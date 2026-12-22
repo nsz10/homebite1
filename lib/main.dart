@@ -10,6 +10,8 @@ import 'package:homebite/services/auth_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  
+    // Ensures that Flutter widgets are initialized before running asynchronous code.
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   runApp(const HomeBiteApp());
 }
