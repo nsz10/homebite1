@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "999685714746",
+    "project_id": "homebite-8eba1",
+    "storage_bucket": "homebite-8eba1.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:999685714746:android:06e8810f7ad94cf6c55603",
+        "android_client_info": {
+          "package_name": "com.homebite.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCBGhJ1bdJtOD6OetBfuhfApjJQytDLPWg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
