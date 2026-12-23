@@ -37,6 +37,10 @@ class AuthService {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _db = FirebaseFirestore.instance;
 
+  // ---------------------------------------------------------------------------
+  // Shared helpers
+  // ---------------------------------------------------------------------------
+
   // Firebase treats emails as case-insensitive. Store and compare one form.
   String _normalizeEmail(String email) {
     return email.trim().toLowerCase();
@@ -46,9 +50,13 @@ class AuthService {
     return RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(email.trim());
   }
 
-  bool _isPhone(String phone) {
-    return RegExp(r'^[0-9]+$').hasMatch(phone.trim());
+  bool _isDigitsOnly(String value) {
+    return RegExp(r'^[0-9]+$').hasMatch(value.trim());
   }
+
+  // ---------------------------------------------------------------------------
+  // Validation
+  // ---------------------------------------------------------------------------
 
   // Field messages for the registration forms. Empty means the field is valid.
   String fullNameError(String fullName) {
@@ -76,7 +84,7 @@ class AuthService {
     if (value.isEmpty) {
       return 'Please enter your phone number.';
     }
-    if (!_isPhone(value)) {
+    if (!_isDigitsOnly(value)) {
       return 'Phone number must contain numbers only.';
     }
     if (value.length != 8) {
@@ -129,7 +137,7 @@ class AuthService {
     if (value.isEmpty) {
       return 'Please enter your Commercial Registration Number.';
     }
-    if (!RegExp(r'^[0-9]+$').hasMatch(value)) {
+    if (!_isDigitsOnly(value)) {
       return 'Commercial Registration Number must contain numbers only.';
     }
     if (value.length != 7) {
@@ -176,29 +184,26 @@ class AuthService {
     return '';
   }
 
-  // Business owners stay out until an admin sets status to "active".
-  // Customers, admins, and guests are not checked here.
-  static String? businessOwnerStatusMessage(String role, String status) {
-    if (role != 'business_owner') {
-      return null;
+  // Login form check. Messages stay different from the registration field checks.
+  String? validateLogin(String email, String password) {
+    if (email.trim().isEmpty || password.isEmpty) {
+      return 'Please fill in all fields.';
     }
-    String value = status.trim().toLowerCase();
-    if (value == 'active') {
-      return null;
+    if (!_isEmail(email)) {
+      return 'Please enter a valid email.';
     }
-    if (value == 'rejected') {
-      return 'Your account has been rejected.';
+    if (password.length < 7) {
+      return 'Password must be at least 7 characters.';
     }
-    if (value == 'disabled') {
-      return 'Your account has been disabled.';
-    }
-    return 'Your account is waiting for Admin approval.';
+    return null;
   }
 
-  // Registration-only message when Firebase says the email is taken.
-  static String? emailTakenMessage(Object error) {
-    if (error is FirebaseAuthException && error.code == 'email-already-in-use') {
-      return 'This email is already registered.';
+  String? validateEmail(String email) {
+    if (email.trim().isEmpty) {
+      return 'Please fill in all fields.';
+    }
+    if (!_isEmail(email)) {
+      return 'Please enter a valid email.';
     }
     return null;
   }
@@ -224,29 +229,6 @@ class AuthService {
     if (passwordMessage.isNotEmpty) return passwordMessage;
     String confirmMessage = confirmPasswordError(password, confirmPassword);
     if (confirmMessage.isNotEmpty) return confirmMessage;
-    return null;
-  }
-
-  String? validateLogin(String email, String password) {
-    if (email.trim().isEmpty || password.isEmpty) {
-      return 'Please fill in all fields.';
-    }
-    if (!_isEmail(email)) {
-      return 'Please enter a valid email.';
-    }
-    if (password.length < 6) {
-      return 'Password must be at least 6 characters.';
-    }
-    return null;
-  }
-
-  String? validateEmail(String email) {
-    if (email.trim().isEmpty) {
-      return 'Please fill in all fields.';
-    }
-    if (!_isEmail(email)) {
-      return 'Please enter a valid email.';
-    }
     return null;
   }
 
@@ -302,6 +284,310 @@ class AuthService {
     String categoryMessage = categoryError(category);
     if (categoryMessage.isNotEmpty) return categoryMessage;
     return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Login
+  // ---------------------------------------------------------------------------
+
+  Future<AppUser> login(String email, String password) async {
+    UserCredential result = await _auth.signInWithEmailAndPassword(
+      email: _normalizeEmail(email),
+      password: password,
+    );
+    return _readUser(result.user!.uid);
+  }
+
+  // Business owners stay out until an admin sets status to "active".
+  // Customers, admins, and guests are not checked here.
+  static String? businessOwnerStatusMessage(String role, String status) {
+    if (role != 'business_owner') {
+      return null;
+    }
+    String value = status.trim().toLowerCase();
+    if (value == 'active') {
+      return null;
+    }
+    if (value == 'rejected') {
+      return 'Your account has been rejected.';
+    }
+    if (value == 'disabled') {
+      return 'Your account has been disabled.';
+    }
+    return 'Your account is waiting for Admin approval.';
+  }
+
+  // ---------------------------------------------------------------------------
+  // Customer Registration
+  // ---------------------------------------------------------------------------
+
+  // Create a customer who can use the app right away.
+  // Returns false when Firebase could not send the verification email.
+  Future<bool> registerCustomer({
+    required String fullName,
+    required String email,
+    required String phone,
+    required String password,
+    double? latitude,
+    double? longitude,
+  }) async {
+    String normalizedEmail = _normalizeEmail(email);
+    User created = await _createAuthAccount(normalizedEmail, password);
+    AppUser user = AppUser(
+      id: created.uid,
+      fullName: fullName.trim(),
+      email: normalizedEmail,
+      phone: phone.trim(),
+      role: 'customer',
+      status: 'active',
+      businessName: '',
+      permitNumber: '',
+    );
+    Map<String, dynamic> extra = {};
+    if (latitude != null && longitude != null) {
+      extra['latitude'] = latitude;
+      extra['longitude'] = longitude;
+    }
+    await _saveNewUser(
+      created,
+      user,
+      false,
+      password: password,
+      extra: extra,
+    );
+    return _sendVerificationEmail(created);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Business Owner Registration
+  // ---------------------------------------------------------------------------
+
+  // Create a business owner. The account stays pending until an admin approves it.
+  Future<bool> registerOwner({
+    required String fullName,
+    required String businessName,
+    required String email,
+    required String phone,
+    required String password,
+    required String permitNumber,
+    required String description,
+    required double latitude,
+    required double longitude,
+    required String category,
+    required String instagram,
+    required String facebook,
+    required String youtube,
+    required String tiktok,
+  }) async {
+    String normalizedEmail = _normalizeEmail(email);
+    User created = await _createAuthAccount(normalizedEmail, password);
+    bool emailSent = await _sendVerificationEmail(created);
+    AppUser user = AppUser(
+      id: created.uid,
+      fullName: fullName.trim(),
+      email: normalizedEmail,
+      phone: phone.trim(),
+      role: 'business_owner',
+      status: 'pending',
+      businessName: businessName.trim(),
+      permitNumber: permitNumber.trim(),
+    );
+    await _saveNewUser(
+      created,
+      user,
+      true,
+      password: password,
+      extra: {
+        'businessDescription': description.trim(),
+        'latitude': latitude,
+        'longitude': longitude,
+        'businessCategory': category,
+        'instagram': instagram.trim(),
+        'facebook': facebook.trim(),
+        'youtube': youtube.trim(),
+        'tiktok': tiktok.trim(),
+      },
+    );
+    return emailSent;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Registration helpers
+  // ---------------------------------------------------------------------------
+
+  // Registration-only message when Firebase says the email is taken.
+  static String? emailTakenMessage(Object error) {
+    if (error is FirebaseAuthException && error.code == 'email-already-in-use') {
+      return 'This email is already registered.';
+    }
+    return null;
+  }
+
+  Future<User> _createAuthAccount(String email, String password) async {
+    UserCredential result = await _auth.createUserWithEmailAndPassword(
+      email: email,
+      password: password,
+    );
+    return result.user!;
+  }
+
+  // If Firestore save fails, delete the Auth account so the email is not stuck.
+  Future<void> _saveNewUser(
+    User created,
+    AppUser user,
+    bool isOwner, {
+    required String password,
+    Map<String, dynamic> extra = const {},
+  }) async {
+    try {
+      await _saveUser(user, isOwner, password: password, extra: extra);
+    } catch (error) {
+      await created.delete();
+      rethrow;
+    }
+  }
+
+  Future<void> _saveUser(
+    AppUser user,
+    bool isOwner, {
+    required String password,
+    Map<String, dynamic> extra = const {},
+  }) async {
+    // One-way hash only. Firebase Authentication keeps the real password.
+    String passwordEncrypted = await Isolate.run(() => _hashPassword(password));
+    Map<String, dynamic> data = {
+      'fullName': user.fullName,
+      'email': user.email,
+      'phone': user.phone,
+      'role': user.role,
+      'status': user.status,
+      'passwordEncrypted': passwordEncrypted,
+      'createdAt': FieldValue.serverTimestamp(),
+    };
+    if (isOwner) {
+      data['businessName'] = user.businessName;
+      data['permitNumber'] = user.permitNumber;
+    }
+    data.addAll(extra);
+    await _db.collection('users').doc(user.id).set(data);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Email Verification
+  // ---------------------------------------------------------------------------
+
+  String get currentEmail => _auth.currentUser?.email ?? '';
+
+  bool get isEmailVerified => _auth.currentUser?.emailVerified ?? false;
+
+  Future<void> sendVerificationEmail() async {
+    User? current = _auth.currentUser;
+    if (current == null) {
+      throw Exception('Please log in again.');
+    }
+    await _sendEmailVerification(current);
+  }
+
+  // Reloads the Firebase user so a link clicked in the email is picked up.
+  Future<bool> checkEmailVerified() async {
+    User? current = _auth.currentUser;
+    if (current == null) {
+      return false;
+    }
+    await current.reload();
+    return _auth.currentUser?.emailVerified ?? false;
+  }
+
+  Future<void> _sendEmailVerification(User user) async {
+    await _auth.setLanguageCode('en');
+    await user.sendEmailVerification();
+  }
+
+  // Sends the Firebase verification email to the address on this account.
+  // Returns false when Firebase rejects the send, so the verify screen can try again.
+  Future<bool> _sendVerificationEmail(User user) async {
+    try {
+      await _sendEmailVerification(user);
+      return true;
+    } catch (error) {
+      try {
+        await user.reload();
+        User? current = _auth.currentUser;
+        if (current == null) {
+          return false;
+        }
+        await _sendEmailVerification(current);
+        return true;
+      } catch (error) {
+        return false;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Password Reset / Forgot Password
+  // ---------------------------------------------------------------------------
+
+  // Password reset hides missing emails when enumeration protection is on.
+  // Sign-up still returns email-already-in-use, so Auth can answer this
+  // without reading the Firestore users collection.
+  Future<bool> _authAccountExists(String email) async {
+    String probePassword = 'Hb${Random.secure().nextInt(1 << 32)}aA1!';
+    try {
+      UserCredential created = await _auth.createUserWithEmailAndPassword(
+        email: email,
+        password: probePassword,
+      );
+      try {
+        await created.user?.delete();
+      } finally {
+        if (_auth.currentUser != null) {
+          await _auth.signOut();
+        }
+      }
+      return false;
+    } on FirebaseAuthException catch (error) {
+      if (error.code == 'email-already-in-use') {
+        return true;
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> sendResetEmail(String email) async {
+    String normalizedEmail = _normalizeEmail(email);
+    bool registered = await _authAccountExists(normalizedEmail);
+    if (!registered) {
+      throw EmailNotRegisteredException();
+    }
+    await _auth.setLanguageCode('en');
+    await _auth.sendPasswordResetEmail(email: normalizedEmail);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Logout
+  // ---------------------------------------------------------------------------
+
+  Future<void> logout() async {
+    await _auth.signOut();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Other authentication-related functions
+  // ---------------------------------------------------------------------------
+
+  // Used when the app opens, so a logged-in user skips the welcome page.
+  Future<AppUser?> getLoggedInUser() async {
+    User? current = _auth.currentUser;
+    if (current == null) {
+      return null;
+    }
+    Map<String, dynamic>? data = await _loadUserData(current.uid);
+    if (data == null) {
+      await _auth.signOut();
+      return null;
+    }
+    return _userFromMap(current.uid, data);
   }
 
   // Turn a Firebase error into a short message for the screen.
@@ -369,247 +655,22 @@ class AuthService {
     );
   }
 
-  Future<void> _saveUser(
-    AppUser user,
-    bool isOwner, {
-    required String password,
-    Map<String, dynamic> extra = const {},
-  }) async {
-    // One-way hash only. Firebase Authentication keeps the real password.
-    String passwordEncrypted = await Isolate.run(() => _hashPassword(password));
-    Map<String, dynamic> data = {
-      'fullName': user.fullName,
-      'email': user.email,
-      'phone': user.phone,
-      'role': user.role,
-      'status': user.status,
-      'passwordEncrypted': passwordEncrypted,
-      'createdAt': FieldValue.serverTimestamp(),
-    };
-    if (isOwner) {
-      data['businessName'] = user.businessName;
-      data['permitNumber'] = user.permitNumber;
-    }
-    data.addAll(extra);
-    await _db.collection('users').doc(user.id).set(data);
-  }
-
-  Future<AppUser> _readUser(String uid) async {
+  Future<Map<String, dynamic>?> _loadUserData(String uid) async {
     DocumentSnapshot<Map<String, dynamic>> doc =
         await _db.collection('users').doc(uid).get();
     Map<String, dynamic>? data = doc.data();
     if (!doc.exists || data == null) {
+      return null;
+    }
+    return data;
+  }
+
+  Future<AppUser> _readUser(String uid) async {
+    Map<String, dynamic>? data = await _loadUserData(uid);
+    if (data == null) {
       throw Exception('Account data was not found.');
     }
     return _userFromMap(uid, data);
-  }
-
-  // Create a customer who can use the app right away.
-  // Returns false when Firebase could not send the verification email.
-  Future<bool> registerCustomer({
-    required String fullName,
-    required String email,
-    required String phone,
-    required String password,
-    double? latitude,
-    double? longitude,
-  }) async {
-    String normalizedEmail = _normalizeEmail(email);
-    UserCredential result = await _auth.createUserWithEmailAndPassword(
-      email: normalizedEmail,
-      password: password,
-    );
-    String uid = result.user!.uid;
-    AppUser user = AppUser(
-      id: uid,
-      fullName: fullName.trim(),
-      email: normalizedEmail,
-      phone: phone.trim(),
-      role: 'customer',
-      status: 'active',
-      businessName: '',
-      permitNumber: '',
-    );
-    Map<String, dynamic> extra = {};
-    if (latitude != null && longitude != null) {
-      extra['latitude'] = latitude;
-      extra['longitude'] = longitude;
-    }
-    try {
-      await _saveUser(user, false, password: password, extra: extra);
-    } catch (error) {
-      await result.user!.delete();
-      rethrow;
-    }
-    return _sendVerificationEmail(result.user!);
-  }
-
-  // Create a business owner. The account stays pending until an admin approves it.
-  Future<bool> registerOwner({
-    required String fullName,
-    required String businessName,
-    required String email,
-    required String phone,
-    required String password,
-    required String permitNumber,
-    required String description,
-    required double latitude,
-    required double longitude,
-    required String category,
-    required String instagram,
-    required String facebook,
-    required String youtube,
-    required String tiktok,
-  }) async {
-    String normalizedEmail = _normalizeEmail(email);
-    UserCredential result = await _auth.createUserWithEmailAndPassword(
-      email: normalizedEmail,
-      password: password,
-    );
-    User created = result.user!;
-    String uid = created.uid;
-    bool emailSent = await _sendVerificationEmail(created);
-    AppUser user = AppUser(
-      id: uid,
-      fullName: fullName.trim(),
-      email: normalizedEmail,
-      phone: phone.trim(),
-      role: 'business_owner',
-      status: 'pending',
-      businessName: businessName.trim(),
-      permitNumber: permitNumber.trim(),
-    );
-    try {
-      await _saveUser(
-        user,
-        true,
-        password: password,
-        extra: {
-          'businessDescription': description.trim(),
-          'latitude': latitude,
-          'longitude': longitude,
-          'businessCategory': category,
-          'instagram': instagram.trim(),
-          'facebook': facebook.trim(),
-          'youtube': youtube.trim(),
-          'tiktok': tiktok.trim(),
-        },
-      );
-    } catch (error) {
-      await created.delete();
-      rethrow;
-    }
-    return emailSent;
-  }
-
-  // Sends the Firebase verification email to the address on this account.
-  // Returns false when Firebase rejects the send, so the verify screen can try again.
-  Future<bool> _sendVerificationEmail(User user) async {
-    try {
-      await _auth.setLanguageCode('en');
-      await user.sendEmailVerification();
-      return true;
-    } catch (error) {
-      try {
-        await user.reload();
-        User? current = _auth.currentUser;
-        if (current == null) {
-          return false;
-        }
-        await _auth.setLanguageCode('en');
-        await current.sendEmailVerification();
-        return true;
-      } catch (error) {
-        return false;
-      }
-    }
-  }
-
-  String get currentEmail => _auth.currentUser?.email ?? '';
-
-  bool get isEmailVerified => _auth.currentUser?.emailVerified ?? false;
-
-  Future<void> sendVerificationEmail() async {
-    User? current = _auth.currentUser;
-    if (current == null) {
-      throw Exception('Please log in again.');
-    }
-    await _auth.setLanguageCode('en');
-    await current.sendEmailVerification();
-  }
-
-  // Reloads the Firebase user so a link clicked in the email is picked up.
-  Future<bool> checkEmailVerified() async {
-    User? current = _auth.currentUser;
-    if (current == null) {
-      return false;
-    }
-    await current.reload();
-    return _auth.currentUser?.emailVerified ?? false;
-  }
-
-  Future<AppUser> login(String email, String password) async {
-    UserCredential result = await _auth.signInWithEmailAndPassword(
-      email: _normalizeEmail(email),
-      password: password,
-    );
-    return _readUser(result.user!.uid);
-  }
-
-  // Password reset hides missing emails when enumeration protection is on.
-  // Sign-up still returns email-already-in-use, so Auth can answer this
-  // without reading the Firestore users collection.
-  Future<bool> _authAccountExists(String email) async {
-    String probePassword = 'Hb${Random.secure().nextInt(1 << 32)}aA1!';
-    try {
-      UserCredential created = await _auth.createUserWithEmailAndPassword(
-        email: email,
-        password: probePassword,
-      );
-      try {
-        await created.user?.delete();
-      } finally {
-        if (_auth.currentUser != null) {
-          await _auth.signOut();
-        }
-      }
-      return false;
-    } on FirebaseAuthException catch (error) {
-      if (error.code == 'email-already-in-use') {
-        return true;
-      }
-      rethrow;
-    }
-  }
-
-  Future<void> sendResetEmail(String email) async {
-    String normalizedEmail = _normalizeEmail(email);
-    bool registered = await _authAccountExists(normalizedEmail);
-    if (!registered) {
-      throw EmailNotRegisteredException();
-    }
-    await _auth.setLanguageCode('en');
-    await _auth.sendPasswordResetEmail(email: normalizedEmail);
-  }
-
-  Future<void> logout() async {
-    await _auth.signOut();
-  }
-
-  // Used when the app opens, so a logged-in user skips the welcome page.
-  Future<AppUser?> getLoggedInUser() async {
-    User? current = _auth.currentUser;
-    if (current == null) {
-      return null;
-    }
-    DocumentSnapshot<Map<String, dynamic>> doc =
-        await _db.collection('users').doc(current.uid).get();
-    Map<String, dynamic>? data = doc.data();
-    if (!doc.exists || data == null) {
-      await _auth.signOut();
-      return null;
-    }
-    return _userFromMap(current.uid, data);
   }
 }
 
